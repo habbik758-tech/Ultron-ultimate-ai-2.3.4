@@ -1344,6 +1344,8 @@ export default function App() {
           body: JSON.stringify({
             city,
             language: settingsRef.current.language,
+            aiProvider: settingsRef.current.aiProvider ?? 'auto',
+            groqModel: settingsRef.current.groqModel ?? 'llama-3.3-70b-versatile',
             timeZone: getClientTimeZone(),
             reminders: remindersRef.current
               .filter((r) => !r.done)
@@ -3970,6 +3972,8 @@ export default function App() {
               starterPrompt={studioStarterPrompt}
               accentColor={accentColor}
               language={settings.language}
+              aiProvider={settings.aiProvider}
+              groqModel={settings.groqModel}
               onSpeakText={(text) => {
                 voice.unlockAudio();
                 voice.speak(text);

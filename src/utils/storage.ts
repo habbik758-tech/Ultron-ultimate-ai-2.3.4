@@ -72,6 +72,8 @@ export const DEFAULT_SETTINGS: UltronSettings = {
   look: 'orb',
   orbStyle: 'neural',
   voiceEngine: 'ultron',
+  aiProvider: 'auto',
+  groqModel: 'llama-3.3-70b-versatile',
   ultronVoice: 'Charon',
   ultronFx: 0,
   voiceNaturalV1: true,

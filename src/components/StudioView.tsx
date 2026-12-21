@@ -20,7 +20,7 @@ import {
   Terminal,
   Volume2,
 } from 'lucide-react';
-import type { Language, StudioMode } from '../types';
+import type { AIProviderPreference, GroqModelId, Language, StudioMode } from '../types';
 import { getAccentInk } from './M3UI';
 
 interface StudioViewProps {
@@ -28,6 +28,8 @@ interface StudioViewProps {
   starterPrompt?: string;
   accentColor: string;
   language: Language;
+  aiProvider?: AIProviderPreference;
+  groqModel?: GroqModelId;
   onSpeakText: (text: string) => void;
   onSaveDoc: (name: string, size: number, text: string) => void;
 }
@@ -107,6 +109,8 @@ export function StudioView({
   starterPrompt = '',
   accentColor,
   language,
+  aiProvider,
+  groqModel,
   onSpeakText,
   onSaveDoc,
 }: StudioViewProps) {
@@ -194,6 +198,8 @@ export function StudioView({
           format: writeFormat,
           tone: writeTone,
           language,
+          aiProvider,
+          groqModel,
         }),
       });
       const data = (await res.json()) as { content?: string; error?: string };
@@ -230,7 +236,12 @@ export function StudioView({
       const res = await fetch('/api/ultron/website', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt: clean, language }),
+        body: JSON.stringify({
+          prompt: clean,
+          language,
+          aiProvider,
+          groqModel,
+        }),
       });
       const data = (await res.json()) as { html?: string; error?: string };
       if (!res.ok || !data.html) {

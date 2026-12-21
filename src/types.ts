@@ -177,6 +177,14 @@ export interface VoiceIdProfile {
 
 export type VoiceEngine = 'ultron';
 
+export type AIProviderPreference = 'auto' | 'gemini' | 'groq';
+
+export type GroqModelId =
+  | 'llama-3.3-70b-versatile'
+  | 'llama-3.1-8b-instant'
+  | 'openai/gpt-oss-120b'
+  | 'openai/gpt-oss-20b';
+
 export type VoiceProviderPreference = 'auto' | 'elevenlabs' | 'gemini';
 
 export type ElevenLabsModelId =
@@ -198,6 +206,8 @@ export interface UltronSettings {
   look: Look;
   orbStyle: OrbStyle;
   voiceEngine: VoiceEngine;
+  aiProvider?: AIProviderPreference;
+  groqModel?: GroqModelId;
   voiceProvider?: VoiceProviderPreference;
   elevenLabsVoiceId?: string;
   elevenLabsModel?: ElevenLabsModelId;

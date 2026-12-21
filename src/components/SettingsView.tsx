@@ -28,9 +28,11 @@ import {
 } from 'lucide-react';
 import {
   ACCENTS,
+  type AIProviderPreference,
   type AccentKey,
   type AssistantMode,
   type ElevenLabsModelId,
+  type GroqModelId,
   type Language,
   type Look,
   type OrbStyle,
@@ -152,6 +154,28 @@ export function SettingsView({
   const [elDefaultVoiceId, setElDefaultVoiceId] = useState('');
   const [elVoicesLoading, setElVoicesLoading] = useState(false);
   const [elVoicesError, setElVoicesError] = useState<string | null>(null);
+  const [aiStatus, setAiStatus] = useState<{
+    hasGeminiKey?: boolean;
+    hasGroqKey?: boolean;
+    groq?: { configured?: boolean; available?: boolean; cooldownSec?: number; defaultModel?: string };
+  } | null>(null);
+
+  const loadAiStatus = async () => {
+    try {
+      const res = await fetch('/api/ultron/ai/status', { cache: 'no-store' });
+      if (res.ok) {
+        setAiStatus(
+          (await res.json()) as {
+            hasGeminiKey?: boolean;
+            hasGroqKey?: boolean;
+            groq?: { configured?: boolean; available?: boolean; cooldownSec?: number; defaultModel?: string };
+          }
+        );
+      }
+    } catch {
+      // ignore transient network check failure
+    }
+  };
 
   const loadElevenLabsVoices = async () => {
     setElVoicesLoading(true);
@@ -180,6 +204,9 @@ export function SettingsView({
   useEffect(() => {
     if (activeSection === 'voice' && serverTtsStatus?.elevenlabs?.configured) {
       void loadElevenLabsVoices();
+    }
+    if (activeSection === 'core') {
+      void loadAiStatus();
     }
   }, [activeSection, serverTtsStatus?.elevenlabs?.configured]);
 
@@ -739,6 +766,119 @@ export function SettingsView({
                   })}
                 </div>
               </div>
+            </section>
+
+            {/* AI Engine & Groq LPU Selector */}
+            <section className="rounded-3xl border border-white/[0.08] bg-[#111116] p-4 sm:p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Zap className="h-4 w-4" style={{ color: accentColor }} />
+                  <div>
+                    <h2 className="font-display text-sm font-bold text-white">AI Engine</h2>
+                    <p className="text-[11px] text-[#A1A1AA]">
+                      Route Chat, Brief &amp; Studio between Gemini and Groq
+                    </p>
+                  </div>
+                </div>
+                <span
+                  className={`text-[11px] font-medium ${
+                    aiStatus?.groq?.available
+                      ? 'text-emerald-400'
+                      : aiStatus?.groq?.configured
+                      ? 'text-amber-300'
+                      : 'text-[#71717A]'
+                  }`}
+                >
+                  Groq:{' '}
+                  {aiStatus?.groq?.available
+                    ? 'Connected'
+                    : aiStatus?.groq?.configured
+                    ? `Cooldown (${aiStatus.groq.cooldownSec ?? 0}s)`
+                    : 'Key not set'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2">
+                {(
+                  [
+                    { id: 'auto', label: 'Auto', desc: 'Smart failover' },
+                    { id: 'gemini', label: 'Gemini', desc: 'Search & Vision' },
+                    { id: 'groq', label: 'Groq', desc: 'Ultra-fast LPU' },
+                  ] as Array<{ id: AIProviderPreference; label: string; desc: string }>
+                ).map((opt) => {
+                  const active = (settings.aiProvider ?? 'auto') === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => onUpdateSettings({ aiProvider: opt.id })}
+                      className="flex min-h-[54px] flex-col items-start justify-center rounded-2xl border px-3 py-2 text-left transition-all active:scale-[0.97] cursor-pointer"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: `${accentColor}1E`,
+                              borderColor: `${accentColor}88`,
+                            }
+                          : {
+                              backgroundColor: '#09090B',
+                              borderColor: 'rgba(255,255,255,0.07)',
+                            }
+                      }
+                    >
+                      <span className="text-xs font-bold text-white">{opt.label}</span>
+                      <span className="text-[10px] text-[#A1A1AA]">{opt.desc}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {(settings.aiProvider ?? 'auto') !== 'gemini' && (
+                <div className="space-y-2">
+                  <p className="text-[11px] font-medium text-[#A1A1AA]">Groq model</p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        { id: 'llama-3.3-70b-versatile', label: 'Llama 3.3 70B', desc: 'Versatile · Best all-round' },
+                        { id: 'llama-3.1-8b-instant', label: 'Llama 3.1 8B', desc: 'Instant · Ultra-fast' },
+                        { id: 'openai/gpt-oss-120b', label: 'GPT-OSS 120B', desc: 'Deep reasoning MoE' },
+                        { id: 'openai/gpt-oss-20b', label: 'GPT-OSS 20B', desc: 'Fast lightweight MoE' },
+                      ] as Array<{ id: GroqModelId; label: string; desc: string }>
+                    ).map((m) => {
+                      const active = (settings.groqModel ?? 'llama-3.3-70b-versatile') === m.id;
+                      return (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => onUpdateSettings({ groqModel: m.id })}
+                          className="flex min-h-[54px] flex-col items-start justify-center rounded-2xl border px-3 py-2 text-left transition-all active:scale-[0.97] cursor-pointer"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: `${accentColor}1E`,
+                                  borderColor: `${accentColor}88`,
+                                }
+                              : {
+                                  backgroundColor: '#09090B',
+                                  borderColor: 'rgba(255,255,255,0.07)',
+                                }
+                          }
+                        >
+                          <span className="text-xs font-bold text-white">{m.label}</span>
+                          <span className="text-[10px] text-[#A1A1AA]">{m.desc}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {!aiStatus?.hasGroqKey && (
+                <p className="text-[11px] leading-relaxed text-[#A1A1AA]">
+                  Add <span className="font-mono text-zinc-200">GROQ_API_KEY</span> in Settings
+                  &gt; Secrets to enable Groq (keys stay strictly on the server, never in the
+                  browser).
+                </p>
+              )}
             </section>
           </>
         )}

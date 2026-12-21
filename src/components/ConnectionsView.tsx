@@ -11,6 +11,14 @@ import {
 interface HealthStatus {
   ok?: boolean;
   hasApiKey?: boolean;
+  hasGeminiKey?: boolean;
+  hasGroqKey?: boolean;
+  groq?: {
+    configured?: boolean;
+    available?: boolean;
+    cooldownSec?: number;
+    defaultModel?: string;
+  };
 }
 
 interface SpeakStatus {
@@ -38,7 +46,7 @@ export function ConnectionsView({ accentColor }: ConnectionsViewProps) {
       const elapsed = Math.round(performance.now() - t0);
       setPingMs(elapsed);
       if (hRes?.ok) setHealth((await hRes.json()) as HealthStatus);
-      else setHealth({ ok: false, hasApiKey: false });
+      else setHealth({ ok: false, hasApiKey: false, hasGeminiKey: false, hasGroqKey: false });
       if (sRes?.ok) setSpeakStatus((await sRes.json()) as SpeakStatus);
       else setSpeakStatus(null);
     } finally {
@@ -50,8 +58,11 @@ export function ConnectionsView({ accentColor }: ConnectionsViewProps) {
     void checkStatus();
   }, [checkStatus]);
 
-  const aiReady = Boolean(health?.hasApiKey);
-  const ttsReady = Boolean(speakStatus?.configured || aiReady);
+  const geminiReady = Boolean(health?.hasGeminiKey);
+  const groqConfigured = Boolean(health?.hasGroqKey ?? health?.groq?.configured);
+  const groqAvailable = Boolean(health?.groq?.available ?? groqConfigured);
+  const aiReady = Boolean(health?.hasApiKey || geminiReady || groqConfigured);
+  const ttsReady = Boolean(speakStatus?.configured || geminiReady);
 
   return (
     <div className="m3-screen mx-auto w-full max-w-3xl px-4 py-4 sm:px-6 lg:py-8 space-y-5">
@@ -98,7 +109,11 @@ export function ConnectionsView({ accentColor }: ConnectionsViewProps) {
             </div>
             <div>
               <p className="font-display text-lg font-bold text-white">
-                {aiReady ? 'All core engines online' : 'Server reachable · Setup pending'}
+                {geminiReady && groqAvailable
+                  ? 'Gemini & Groq engines online'
+                  : aiReady
+                  ? 'Core AI engine online'
+                  : 'Server reachable · Setup pending'}
               </p>
               <p className="mt-0.5 text-xs text-[#A1A1AA]">
                 Server-managed credentials · Zero keys stored in browser
@@ -114,20 +129,36 @@ export function ConnectionsView({ accentColor }: ConnectionsViewProps) {
         </div>
       </div>
 
-      {/* 2x2 Matrix Cards */}
+      {/* Matrix Cards */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         {[
           {
-            title: 'Core Reasoning',
-            sub: 'Gemini chat, Vision & Studio',
+            title: 'Gemini Core',
+            sub: 'Chat, Vision, Memory & Studio',
             icon: Cpu,
-            ok: aiReady,
-            label: aiReady ? 'Connected' : 'Configure secret',
-            detail: aiReady
+            ok: geminiReady,
+            label: geminiReady ? 'Connected' : 'Configure secret',
+            detail: geminiReady
               ? 'Server proxy verified and ready.'
               : 'Set GEMINI_API_KEY in Settings > Secrets.',
             tint: '#38BDF8',
-            delay: '80ms',
+            delay: '60ms',
+          },
+          {
+            title: 'Groq LPU Engine',
+            sub: health?.groq?.defaultModel || 'llama-3.3-70b-versatile',
+            icon: Sparkles,
+            ok: groqAvailable,
+            label: groqAvailable
+              ? 'Connected'
+              : groqConfigured
+              ? `Cooldown (${health?.groq?.cooldownSec ?? 0}s)`
+              : 'Configure secret',
+            detail: groqConfigured
+              ? 'Ultra-fast chat, Brief, Studio & tool-call actions ready.'
+              : 'Set GROQ_API_KEY in Settings > Secrets to enable Groq.',
+            tint: '#F97316',
+            delay: '120ms',
           },
           {
             title: 'Neural Voice',
@@ -139,17 +170,7 @@ export function ConnectionsView({ accentColor }: ConnectionsViewProps) {
               ? 'Expressive server voice ready.'
               : 'Using local browser speech engine.',
             tint: accentColor,
-            delay: '140ms',
-          },
-          {
-            title: 'Creative Studio',
-            sub: 'Write, Code & Website Builder',
-            icon: Sparkles,
-            ok: aiReady,
-            label: aiReady ? 'Ready' : 'Pending',
-            detail: 'Build responsive HTML websites, emails, notes, and code.',
-            tint: '#34D399',
-            delay: '200ms',
+            delay: '180ms',
           },
           {
             title: 'Device Vault',
@@ -159,7 +180,7 @@ export function ConnectionsView({ accentColor }: ConnectionsViewProps) {
             label: 'Private',
             detail: 'Stored locally with salted SHA-256 profile hash.',
             tint: '#E4E4E7',
-            delay: '260ms',
+            delay: '240ms',
           },
         ].map(({ title, sub, icon: Icon, ok, label, detail, tint, delay }) => (
           <div

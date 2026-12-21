@@ -153,6 +153,20 @@ const PRIMARY_ATTEMPT_TIMEOUT_MS = 5_500;
 let primaryModelBlockedUntil = 0;
 let searchQuotaBlockedUntil = 0;
 
+const GROQ_CHAT_COMPLETIONS_URL = 'https://api.groq.com/openai/v1/chat/completions';
+const GROQ_DEFAULT_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_ALLOWED_MODELS = new Set([
+  'llama-3.3-70b-versatile',
+  'llama-3.1-8b-instant',
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+]);
+const GROQ_TIMEOUT_MS = 12_000;
+const ALLOWED_AI_PROVIDERS = new Set<'auto' | 'gemini' | 'groq'>(['auto', 'gemini', 'groq']);
+let groqBlockedUntil = 0;
+let groqFailCount = 0;
+let groqLastErrorCode = '';
+
 const ALLOWED_IMAGE_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const ALLOWED_MODES = new Set(['balanced', 'fast', 'concise']);
 const ALLOWED_LANGUAGES = new Set(['English', 'Hinglish', 'Hindi']);
@@ -667,8 +681,259 @@ function mapGeminiError(err: unknown): { status: number; message: string; code: 
   };
 }
 
+const GROQ_TOOLS = ULTRON_TOOLS.map((tool) => ({
+  type: 'function' as const,
+  function: {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  },
+}));
+
+interface GroqChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+interface GroqToolCall {
+  id?: string;
+  type?: string;
+  function?: {
+    name?: string;
+    arguments?: string;
+  };
+}
+
+function getGroqApiKey(): string {
+  return (process.env.GROQ_API_KEY || '').trim();
+}
+
+function resolveAiProvider(raw: unknown): 'auto' | 'gemini' | 'groq' {
+  const candidate = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  return ALLOWED_AI_PROVIDERS.has(candidate as 'auto' | 'gemini' | 'groq')
+    ? (candidate as 'auto' | 'gemini' | 'groq')
+    : 'auto';
+}
+
+function resolveGroqModel(raw: unknown): string {
+  const fromReq = typeof raw === 'string' ? raw.trim() : '';
+  if (fromReq && GROQ_ALLOWED_MODELS.has(fromReq)) return fromReq;
+  const fromEnv = (process.env.GROQ_MODEL || '').trim();
+  if (fromEnv && GROQ_ALLOWED_MODELS.has(fromEnv)) return fromEnv;
+  return GROQ_DEFAULT_MODEL;
+}
+
+function recordGroqSuccess(): void {
+  groqBlockedUntil = 0;
+  groqFailCount = 0;
+  groqLastErrorCode = '';
+}
+
+function recordGroqFailure(code: string, cooldownMs: number): void {
+  groqFailCount = Math.min(10, groqFailCount + 1);
+  groqLastErrorCode = code;
+  groqBlockedUntil = Math.max(groqBlockedUntil, Date.now() + cooldownMs);
+}
+
+function getGroqStatusSnapshot() {
+  const configured = Boolean(getGroqApiKey());
+  const now = Date.now();
+  const cooldownSec =
+    configured && groqBlockedUntil > now
+      ? Math.max(1, Math.ceil((groqBlockedUntil - now) / 1000))
+      : 0;
+  return {
+    configured,
+    available: configured && cooldownSec === 0,
+    cooldownSec,
+    failCount: groqFailCount,
+    lastErrorCode: groqLastErrorCode || undefined,
+    defaultModel: resolveGroqModel(undefined),
+    models: Array.from(GROQ_ALLOWED_MODELS),
+  };
+}
+
+function extractPendingActionsFromGroqToolCalls(toolCalls: unknown): PendingAction[] {
+  if (!Array.isArray(toolCalls)) return [];
+  const normalizedSteps: Array<{
+    type: 'function_call';
+    id?: string;
+    name?: string;
+    arguments: Record<string, unknown>;
+  }> = [];
+
+  for (const call of toolCalls) {
+    if (!call || typeof call !== 'object') continue;
+    const tc = call as GroqToolCall;
+    const fnName = typeof tc.function?.name === 'string' ? tc.function.name : '';
+    if (!fnName) continue;
+    let parsedArgs: Record<string, unknown> = {};
+    if (typeof tc.function?.arguments === 'string' && tc.function.arguments.trim()) {
+      try {
+        const candidate = JSON.parse(tc.function.arguments) as unknown;
+        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+          parsedArgs = candidate as Record<string, unknown>;
+        }
+      } catch {
+        continue;
+      }
+    }
+    normalizedSteps.push({
+      type: 'function_call',
+      id: typeof tc.id === 'string' ? tc.id : undefined,
+      name: fnName,
+      arguments: parsedArgs,
+    });
+  }
+  return extractPendingActions(normalizedSteps);
+}
+
+async function callGroqChatCompletions(params: {
+  messages: GroqChatMessage[];
+  model?: unknown;
+  tools?: typeof GROQ_TOOLS;
+  temperature?: number;
+  maxTokens?: number;
+}): Promise<{ text: string; pendingActions: PendingAction[]; modelUsed: string }> {
+  const apiKey = getGroqApiKey();
+  if (!apiKey) {
+    const err = new Error('GROQ_API_KEY is not configured on the server.');
+    (err as unknown as { statusCode: number; code: string }).statusCode = 503;
+    (err as unknown as { statusCode: number; code: string }).code = 'MISSING_GROQ_KEY';
+    throw err;
+  }
+
+  const modelUsed = resolveGroqModel(params.model);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GROQ_TIMEOUT_MS);
+
+  try {
+    const payload: Record<string, unknown> = {
+      model: modelUsed,
+      messages: params.messages,
+      temperature: typeof params.temperature === 'number' ? Math.min(1.5, Math.max(0, params.temperature)) : 0.6,
+      max_tokens: typeof params.maxTokens === 'number' ? Math.min(8192, Math.max(64, Math.round(params.maxTokens))) : 1024,
+    };
+    if (params.tools && params.tools.length > 0) {
+      payload.tools = params.tools;
+      payload.tool_choice = 'auto';
+    }
+
+    const upstream = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    });
+
+    if (!upstream.ok) {
+      const errBody = (await upstream.json().catch(() => ({}))) as {
+        error?: { message?: string; code?: string; type?: string };
+      };
+      const status = upstream.status;
+      const errCode = sanitizeString(errBody?.error?.code || errBody?.error?.type, 80) || `HTTP_${status}`;
+      const errMsg = sanitizeString(errBody?.error?.message, 240) || `Groq API returned HTTP ${status}`;
+      if (status === 429) {
+        recordGroqFailure('RATE_LIMIT', 30_000);
+      } else if (status === 401 || status === 403) {
+        recordGroqFailure('AUTH_ERROR', 2 * 60_000);
+      } else if (status >= 500) {
+        recordGroqFailure(errCode, 20_000);
+      }
+      const err = new Error(errMsg);
+      (err as unknown as { statusCode: number; code: string }).statusCode = status;
+      (err as unknown as { statusCode: number; code: string }).code = errCode;
+      throw err;
+    }
+
+    const json = (await upstream.json()) as {
+      model?: string;
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          tool_calls?: GroqToolCall[];
+        };
+      }>;
+    };
+
+    recordGroqSuccess();
+    const message = json.choices?.[0]?.message;
+    const text = typeof message?.content === 'string' ? message.content.trim() : '';
+    const pendingActions = extractPendingActionsFromGroqToolCalls(message?.tool_calls);
+    const resolvedModel =
+      typeof json.model === 'string' && GROQ_ALLOWED_MODELS.has(json.model) ? json.model : modelUsed;
+    return { text, pendingActions, modelUsed: resolvedModel };
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      recordGroqFailure('TIMEOUT', 15_000);
+      const timeoutErr = new Error('Groq API request timed out.');
+      (timeoutErr as unknown as { statusCode: number; code: string }).statusCode = 504;
+      (timeoutErr as unknown as { statusCode: number; code: string }).code = 'TIMEOUT';
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mapGroqError(err: unknown): { status: number; message: string; code: string } {
+  const { status, code } = extractErrorDetails(err);
+  if (!getGroqApiKey()) {
+    return {
+      status: 503,
+      code: 'MISSING_GROQ_KEY',
+      message: 'Groq API key is not configured yet. Please set GROQ_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (status === 401 || status === 403 || code === 'AUTH_ERROR') {
+    return {
+      status: 403,
+      code: 'GROQ_AUTH_ERROR',
+      message: 'The configured Groq API key was rejected. Please verify GROQ_API_KEY in Settings > Secrets.',
+    };
+  }
+  if (status === 429 || code === 'RATE_LIMIT') {
+    return {
+      status: 429,
+      code: 'GROQ_RATE_LIMIT',
+      message: 'Groq rate limit reached. Wait a moment and retry, or switch AI engine to Auto/Gemini.',
+    };
+  }
+  return {
+    status: 502,
+    code: 'GROQ_UPSTREAM_ERROR',
+    message: 'Could not reach the Groq service right now. Please try again in a moment.',
+  };
+}
+
+function buildProviderStatusPayload() {
+  const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const groq = getGroqStatusSnapshot();
+  return {
+    hasGeminiKey,
+    hasGroqKey: groq.configured,
+    hasApiKey: hasGeminiKey || groq.configured,
+    gemini: {
+      configured: hasGeminiKey,
+      available: hasGeminiKey && Date.now() >= primaryModelBlockedUntil,
+      primaryModel: PRIMARY_MODEL,
+      fallbackModel: FALLBACK_MODEL,
+    },
+    groq,
+  };
+}
+
 app.get('/api/health', (_req: Request, res: Response) => {
-  res.json({ ok: true, hasApiKey: Boolean(process.env.GEMINI_API_KEY) });
+  res.json({ ok: true, ...buildProviderStatusPayload() });
+});
+
+app.get('/api/ultron/ai/status', (_req: Request, res: Response) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json(buildProviderStatusPayload());
 });
 
 app.get('/api/time', (_req: Request, res: Response) => {
@@ -680,14 +945,8 @@ app.get('/api/time', (_req: Request, res: Response) => {
 });
 
 app.post('/api/ultron/chat', async (req: Request, res: Response) => {
+  const providerRef: { active: 'gemini' | 'groq' } = { active: 'gemini' };
   try {
-    if (!process.env.GEMINI_API_KEY) {
-      return res.status(503).json({
-        error: 'AI service key is not configured yet. Please check Settings > Secrets.',
-        code: 'MISSING_KEY',
-      });
-    }
-
     const body = req.body ?? {};
     const message = sanitizeString(body.message, 4000);
     if (!message) {
@@ -695,6 +954,30 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
     }
 
     const settings = body.settings && typeof body.settings === 'object' ? body.settings : {};
+    const aiProvider = resolveAiProvider(settings.aiProvider ?? body.aiProvider);
+    const requestedGroqModel = settings.groqModel ?? body.groqModel;
+    const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    const hasGroq = Boolean(getGroqApiKey());
+
+    if (!hasGemini && !hasGroq) {
+      return res.status(503).json({
+        error: 'No AI service key is configured yet. Set GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
+        code: 'MISSING_KEY',
+      });
+    }
+    if (aiProvider === 'groq' && !hasGroq) {
+      return res.status(503).json({
+        error: 'Groq API key is not configured yet. Please set GROQ_API_KEY in Settings > Secrets.',
+        code: 'MISSING_GROQ_KEY',
+      });
+    }
+    if (aiProvider === 'gemini' && !hasGemini) {
+      return res.status(503).json({
+        error: 'Gemini API key is not configured yet. Set GEMINI_API_KEY in Settings > Secrets or switch AI engine to Groq.',
+        code: 'MISSING_KEY',
+      });
+    }
+
     const language = ALLOWED_LANGUAGES.has(settings.language) ? String(settings.language) : 'Hinglish';
     const mode = ALLOWED_MODES.has(settings.mode) ? String(settings.mode) : 'balanced';
     const voiceChat = Boolean(body.voiceChat);
@@ -787,6 +1070,70 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
       timeZone,
     });
 
+    const formatReplyFallback = (rawReply: string, actions: PendingAction[]) => {
+      if (rawReply) return rawReply;
+      if (actions.length > 0) {
+        return language === 'Hinglish'
+          ? `Maine ${actions.length === 1 ? 'yeh action' : 'yeh actions'} prepare kar diya hai. Neeche review karke Approve ya Reject karo.`
+          : language === 'Hindi'
+          ? `मैंने यह कार्य तैयार कर दिया है। कृपया नीचे देखकर स्वीकृति दें या रद्द करें।`
+          : `I prepared ${actions.length === 1 ? 'this action' : 'these actions'} for you. Please review and approve or reject below.`;
+      }
+      return language === 'Hinglish'
+        ? 'Samajh gaya. Kya main aur kuch help kar sakta hoon?'
+        : 'Got it. How else can I help?';
+    };
+
+    const runGroqTurn = async (noteWebSearchUnavailable: boolean) => {
+      providerRef.active = 'groq';
+      const groqMessages: GroqChatMessage[] = [
+        {
+          role: 'system',
+          content: noteWebSearchUnavailable
+            ? `${systemInstruction}\nNote: Live web search is unavailable on Groq, so answer directly from general knowledge and be transparent about real-time news/weather.`
+            : systemInstruction,
+        },
+        ...history.map((item) => ({
+          role: item.role,
+          content: item.text,
+        })),
+        { role: 'user', content: message },
+      ];
+      const result = await callGroqChatCompletions({
+        messages: groqMessages,
+        model: requestedGroqModel,
+        tools: GROQ_TOOLS,
+        temperature: voiceChat ? 0.55 : mode === 'fast' ? 0.5 : 0.65,
+        maxTokens: voiceChat ? 220 : mode === 'concise' ? 320 : 1024,
+      });
+      return {
+        reply: formatReplyFallback(result.text, result.pendingActions),
+        pendingActions: result.pendingActions,
+        sources: [] as SourceCitation[],
+        searchFallbackUsed: noteWebSearchUnavailable,
+        modelUsed: result.modelUsed,
+        providerUsed: 'groq' as const,
+        latencyMs: Date.now() - startedAt,
+      };
+    };
+
+    const tryGroqFirst =
+      aiProvider === 'groq' || (aiProvider === 'auto' && !hasGemini && hasGroq);
+
+    if (tryGroqFirst) {
+      try {
+        providerRef.active = 'groq';
+        return res.json(await runGroqTurn(webSearch));
+      } catch (groqErr) {
+        if (aiProvider === 'groq' && hasGemini && isRetryableError(groqErr)) {
+          console.warn('[/api/ultron/chat] Groq failed; failing over to Gemini');
+        } else {
+          throw groqErr;
+        }
+      }
+    }
+
+    providerRef.active = 'gemini';
     const inputSteps = [
       ...history.map((item) =>
         item.role === 'user'
@@ -801,28 +1148,46 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
     let modelUsed = PRIMARY_MODEL;
     const canTrySearch = webSearch && Date.now() >= searchQuotaBlockedUntil;
 
-    if (canTrySearch) {
-      try {
-        interaction = await withTimeout(
-          ai.interactions.create({
-            model: PRIMARY_MODEL,
-            input: inputSteps,
-            system_instruction: systemInstruction,
-            tools: [{ type: 'google_search' as const }, ...ULTRON_TOOLS],
-            generation_config: { thinking_level: thinkingLevel },
-            store: false,
-          }),
-          4500
-        );
-      } catch (searchErr) {
-        if (!isQuotaError(searchErr)) throw searchErr;
-        searchQuotaBlockedUntil = Date.now() + 15 * 60_000;
-        searchFallbackUsed = true;
+    try {
+      if (canTrySearch) {
+        try {
+          interaction = await withTimeout(
+            ai.interactions.create({
+              model: PRIMARY_MODEL,
+              input: inputSteps,
+              system_instruction: systemInstruction,
+              tools: [{ type: 'google_search' as const }, ...ULTRON_TOOLS],
+              generation_config: { thinking_level: thinkingLevel },
+              store: false,
+            }),
+            4500
+          );
+        } catch (searchErr) {
+          if (!isQuotaError(searchErr)) throw searchErr;
+          searchQuotaBlockedUntil = Date.now() + 15 * 60_000;
+          searchFallbackUsed = true;
+          const result = await runInteractionWithFallback(
+            {
+              input: inputSteps,
+              system_instruction:
+                `${systemInstruction}\nNote: Live web search is temporarily unavailable on this key, so answer directly from general knowledge and be transparent if the user asks for real-time news or weather.`,
+              tools: ULTRON_TOOLS,
+              generation_config: { thinking_level: thinkingLevel },
+              store: false,
+            },
+            '/api/ultron/chat'
+          );
+          interaction = result.interaction;
+          modelUsed = result.modelUsed;
+        }
+      } else {
+        if (webSearch) searchFallbackUsed = true;
         const result = await runInteractionWithFallback(
           {
             input: inputSteps,
-            system_instruction:
-              `${systemInstruction}\nNote: Live web search is temporarily unavailable on this key, so answer directly from general knowledge and be transparent if the user asks for real-time news or weather.`,
+            system_instruction: webSearch
+              ? `${systemInstruction}\nNote: Live web search is temporarily paused on this key, so answer directly from general knowledge and be transparent about real-time news/weather.`
+              : systemInstruction,
             tools: ULTRON_TOOLS,
             generation_config: { thinking_level: thinkingLevel },
             store: false,
@@ -832,41 +1197,18 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
         interaction = result.interaction;
         modelUsed = result.modelUsed;
       }
-    } else {
-      if (webSearch) searchFallbackUsed = true;
-      const result = await runInteractionWithFallback(
-        {
-          input: inputSteps,
-          system_instruction: webSearch
-            ? `${systemInstruction}\nNote: Live web search is temporarily paused on this key, so answer directly from general knowledge and be transparent about real-time news/weather.`
-            : systemInstruction,
-          tools: ULTRON_TOOLS,
-          generation_config: { thinking_level: thinkingLevel },
-          store: false,
-        },
-        '/api/ultron/chat'
-      );
-      interaction = result.interaction;
-      modelUsed = result.modelUsed;
+    } catch (geminiErr) {
+      if (aiProvider === 'auto' && hasGroq && Date.now() >= groqBlockedUntil && isRetryableError(geminiErr)) {
+        console.warn('[/api/ultron/chat] Gemini hit error/quota; failing over to Groq');
+        providerRef.active = 'groq';
+        return res.json(await runGroqTurn(webSearch));
+      }
+      throw geminiErr;
     }
 
     const pendingActions = extractPendingActions(interaction.steps);
     const sources = extractCitations(interaction.steps);
-    let reply = interaction.output_text?.trim() ?? '';
-
-    if (!reply && pendingActions.length > 0) {
-      reply =
-        language === 'Hinglish'
-          ? `Maine ${pendingActions.length === 1 ? 'yeh action' : 'yeh actions'} prepare kar diya hai. Neeche review karke Approve ya Reject karo.`
-          : language === 'Hindi'
-          ? `मैंने यह कार्य तैयार कर दिया है। कृपया नीचे देखकर स्वीकृति दें या रद्द करें।`
-          : `I prepared ${pendingActions.length === 1 ? 'this action' : 'these actions'} for you. Please review and approve or reject below.`;
-    } else if (!reply) {
-      reply =
-        language === 'Hinglish'
-          ? 'Samajh gaya. Kya main aur kuch help kar sakta hoon?'
-          : 'Got it. How else can I help?';
-    }
+    const reply = formatReplyFallback(interaction.output_text?.trim() ?? '', pendingActions);
 
     return res.json({
       reply,
@@ -874,11 +1216,12 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
       sources,
       searchFallbackUsed,
       modelUsed,
+      providerUsed: 'gemini' as const,
       latencyMs: Date.now() - startedAt,
     });
   } catch (err) {
     logRouteError('/api/ultron/chat', err);
-    const mapped = mapGeminiError(err);
+    const mapped = providerRef.active === 'groq' ? mapGroqError(err) : mapGeminiError(err);
     return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
   }
 });
@@ -1266,15 +1609,20 @@ app.post('/api/ultron/vision', async (req: Request, res: Response) => {
 });
 
 app.post('/api/ultron/brief', async (req: Request, res: Response) => {
+  let activeProvider: 'gemini' | 'groq' = 'gemini';
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    const body = req.body ?? {};
+    const aiProvider = resolveAiProvider(body.aiProvider);
+    const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    const hasGroq = Boolean(getGroqApiKey());
+
+    if (!hasGemini && !hasGroq) {
       return res.status(503).json({
-        error: 'AI service key is not configured yet. Please check Settings > Secrets.',
+        error: 'No AI service key is configured yet. Set GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
         code: 'MISSING_KEY',
       });
     }
 
-    const body = req.body ?? {};
     const city = sanitizeString(body.city, 80) || 'New Delhi';
     const language = ALLOWED_LANGUAGES.has(body.language) ? String(body.language) : 'Hinglish';
     const reminders = Array.isArray(body.reminders)
@@ -1298,10 +1646,6 @@ app.post('/api/ultron/brief', async (req: Request, res: Response) => {
       'Keep the entire brief under 160 words so it reads comfortably on a phone screen.',
     ].join('\n');
 
-    let interaction;
-    let liveSearchUsed = false;
-    let modelUsed = PRIMARY_MODEL;
-
     const offlinePrompt = [
       `Create a concise mobile Daily Focus Brief for ${todayStr} in ${city}.`,
       reminders.length > 0 ? `User reminders: ${reminders.join('; ')}` : 'User has no pending reminders.',
@@ -1309,6 +1653,30 @@ app.post('/api/ultron/brief', async (req: Request, res: Response) => {
       'Instead, include: (1) a realistic prioritized focus plan based on the reminders, (2) a short productivity cue, and (3) a one-line reminder to check live weather/news when web search quota is active.',
       'Keep the entire brief under 140 words.',
     ].join('\n');
+
+    if ((aiProvider === 'groq' && hasGroq) || (!hasGemini && hasGroq)) {
+      activeProvider = 'groq';
+      const result = await callGroqChatCompletions({
+        model: body.groqModel,
+        messages: [
+          { role: 'system', content: `You are OpenUltron Mobile preparing a concise daily focus briefing. ${langHint}` },
+          { role: 'user', content: offlinePrompt },
+        ],
+        maxTokens: 512,
+      });
+      return res.json({
+        brief: result.text || 'Morning brief unavailable right now.',
+        sources: [],
+        liveSearchUsed: false,
+        modelUsed: result.modelUsed,
+        providerUsed: 'groq',
+        generatedAt: new Date().toISOString(),
+      });
+    }
+
+    let interaction;
+    let liveSearchUsed = false;
+    let modelUsed = PRIMARY_MODEL;
 
     if (Date.now() >= searchQuotaBlockedUntil) {
       try {
@@ -1359,11 +1727,12 @@ app.post('/api/ultron/brief', async (req: Request, res: Response) => {
       sources,
       liveSearchUsed,
       modelUsed,
+      providerUsed: 'gemini',
       generatedAt: new Date().toISOString(),
     });
   } catch (err) {
     logRouteError('/api/ultron/brief', err);
-    const mapped = mapGeminiError(err);
+    const mapped = activeProvider === 'groq' ? mapGroqError(err) : mapGeminiError(err);
     return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
   }
 });
@@ -4429,14 +4798,19 @@ function extractHtmlDocument(raw: string): string {
 }
 
 app.post('/api/ultron/write', async (req: Request, res: Response) => {
+  let activeProvider: 'gemini' | 'groq' = 'gemini';
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    const body = req.body ?? {};
+    const aiProvider = resolveAiProvider(body.aiProvider);
+    const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    const hasGroq = Boolean(getGroqApiKey());
+
+    if (!hasGemini && !hasGroq) {
       return res.status(503).json({
-        error: 'AI service key is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+        error: 'No AI service key is configured yet. Set GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
         code: 'MISSING_KEY',
       });
     }
-    const body = req.body ?? {};
     const prompt = sanitizeString(body.prompt, 2000);
     const format = sanitizeString(body.format, 40) || 'Note';
     const tone = sanitizeString(body.tone, 40) || 'Friendly';
@@ -4452,18 +4826,41 @@ app.post('/api/ultron/write', async (req: Request, res: Response) => {
         ? 'Write in natural Hindi (Devanagari script) unless the user asks for code.'
         : 'Write in clear, natural English.';
 
+    const systemInstruction = [
+      'You are a versatile writing and coding assistant inside OpenUltron.',
+      'Deliver polished, ready-to-use output directly without unnecessary preamble.',
+      format.toLowerCase() === 'code'
+        ? 'Return clean, well-structured, runnable code with brief comments and minimal explanation.'
+        : 'Match the requested format cleanly (headings, concise paragraphs, or bullets where helpful).',
+      langRule,
+    ].join('\n');
+
     const startedAt = Date.now();
+    if ((aiProvider === 'groq' && hasGroq) || (!hasGemini && hasGroq)) {
+      activeProvider = 'groq';
+      const result = await callGroqChatCompletions({
+        model: body.groqModel,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: `Format: ${format}\nTone: ${tone}\nRequest: ${prompt}` },
+        ],
+        maxTokens: format.toLowerCase() === 'code' ? 2048 : 1400,
+      });
+      if (!result.text) {
+        return res.status(502).json({ error: 'No draft returned. Please try again.' });
+      }
+      return res.json({
+        content: result.text,
+        modelUsed: result.modelUsed,
+        providerUsed: 'groq',
+        latencyMs: Date.now() - startedAt,
+      });
+    }
+
     const { interaction, modelUsed } = await runInteractionWithFallback(
       {
         input: `Format: ${format}\nTone: ${tone}\nRequest: ${prompt}`,
-        system_instruction: [
-          'You are a versatile writing and coding assistant inside OpenUltron.',
-          'Deliver polished, ready-to-use output directly without unnecessary preamble.',
-          format.toLowerCase() === 'code'
-            ? 'Return clean, well-structured, runnable code with brief comments and minimal explanation.'
-            : 'Match the requested format cleanly (headings, concise paragraphs, or bullets where helpful).',
-          langRule,
-        ].join('\n'),
+        system_instruction: systemInstruction,
         generation_config: { thinking_level: format.toLowerCase() === 'code' ? 'medium' : 'low' },
         store: false,
       },
@@ -4478,24 +4875,30 @@ app.post('/api/ultron/write', async (req: Request, res: Response) => {
     return res.json({
       content,
       modelUsed,
+      providerUsed: 'gemini',
       latencyMs: Date.now() - startedAt,
     });
   } catch (err) {
     logRouteError('/api/ultron/write', err);
-    const mapped = mapGeminiError(err);
+    const mapped = activeProvider === 'groq' ? mapGroqError(err) : mapGeminiError(err);
     return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
   }
 });
 
 app.post('/api/ultron/website', async (req: Request, res: Response) => {
+  let activeProvider: 'gemini' | 'groq' = 'gemini';
   try {
-    if (!process.env.GEMINI_API_KEY) {
+    const body = req.body ?? {};
+    const aiProvider = resolveAiProvider(body.aiProvider);
+    const hasGemini = Boolean((process.env.GEMINI_API_KEY || '').trim());
+    const hasGroq = Boolean(getGroqApiKey());
+
+    if (!hasGemini && !hasGroq) {
       return res.status(503).json({
-        error: 'AI service key is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+        error: 'No AI service key is configured yet. Set GEMINI_API_KEY or GROQ_API_KEY in Settings > Secrets.',
         code: 'MISSING_KEY',
       });
     }
-    const body = req.body ?? {};
     const prompt = sanitizeString(body.prompt, 1200);
     const language = ALLOWED_LANGUAGES.has(body.language) ? String(body.language) : 'English';
     if (!prompt) {
@@ -4516,6 +4919,28 @@ app.post('/api/ultron/website', async (req: Request, res: Response) => {
         : 'Use crisp, realistic English copy matching the prompt.',
     ].join('\n');
 
+    if ((aiProvider === 'groq' && hasGroq) || (!hasGemini && hasGroq)) {
+      activeProvider = 'groq';
+      const result = await callGroqChatCompletions({
+        model: body.groqModel,
+        messages: [
+          { role: 'system', content: systemInstruction },
+          { role: 'user', content: `Build a complete responsive single-file website for: ${prompt}` },
+        ],
+        maxTokens: 4096,
+      });
+      const html = extractHtmlDocument(result.text);
+      if (!html || !/<html|<!doctype html/i.test(html)) {
+        return res.status(502).json({ error: 'Could not generate website code. Please try again with a short description.' });
+      }
+      return res.json({
+        html,
+        modelUsed: result.modelUsed,
+        providerUsed: 'groq',
+        latencyMs: Date.now() - startedAt,
+      });
+    }
+
     const { interaction, modelUsed } = await runInteractionWithFallback(
       {
         input: `Build a complete responsive single-file website for: ${prompt}`,
@@ -4534,11 +4959,12 @@ app.post('/api/ultron/website', async (req: Request, res: Response) => {
     return res.json({
       html,
       modelUsed,
+      providerUsed: 'gemini',
       latencyMs: Date.now() - startedAt,
     });
   } catch (err) {
     logRouteError('/api/ultron/website', err);
-    const mapped = mapGeminiError(err);
+    const mapped = activeProvider === 'groq' ? mapGroqError(err) : mapGeminiError(err);
     return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
   }
 });
