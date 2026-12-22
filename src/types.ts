@@ -217,6 +217,9 @@ export interface UltronSettings {
   fastModeV1?: boolean;
   ultronRedDefaultV1?: boolean;
   personaMode: PersonaMode;
+  humanCaring?: boolean;
+  caringVoiceMood?: boolean;
+  caringCheckIns?: boolean;
   ultronLikes: string[];
   ultronDislikes: string[];
   rate: number;

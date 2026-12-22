@@ -20,3 +20,10 @@ test('tooShortToJudge flags 1-2 word replies', () => {
   assert.equal(tooShortToJudge('stop it'), true);
   assert.equal(tooShortToJudge('start a timer now'), false);
 });
+
+test('isPastEcho and isBargeIn handle Devanagari Hindi transcripts', () => {
+  const said = ['हाँ बॉस, आज मौसम बहुत अच्छा है।'];
+  assert.equal(isPastEcho('हाँ बॉस आज मौसम बहुत अच्छा है', said), true);
+  assert.equal(isPastEcho('राईस्टार को जानते हो क्या', said), false);
+  assert.equal(isBargeIn('अरे रुको अभी दूसरा सवाल पूछना है', said[0]), true);
+});

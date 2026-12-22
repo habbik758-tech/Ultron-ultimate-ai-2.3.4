@@ -2,8 +2,10 @@
  * Heard text that is Ultron's own recent words coming back through a mic.
  * Ported directly from codeWithNitish01/OpenUltron frontend/src/lib/echo.ts.
  */
+const WORD_RE = /[\p{L}\p{M}\p{N}']+/gu;
+
 export function isPastEcho(heard: string, said: string[]): boolean {
-  const words = (s: string) => s.toLowerCase().match(/[a-z0-9']+/g) ?? [];
+  const words = (s: string) => s.toLowerCase().match(WORD_RE) ?? [];
   const h = words(heard);
   const p = words(said.join(' '));
   if (h.length < 4) return false;
@@ -24,8 +26,8 @@ export function isPastEcho(heard: string, said: string[]): boolean {
  * words it is saying now. Fewer words, or its own voice misheard, keep it talking.
  */
 export function isBargeIn(heard: string, speaking: string): boolean {
-  const said = speaking.toLowerCase().match(/[a-z0-9']+/g) ?? [];
-  const long = (heard.toLowerCase().match(/[a-z0-9']+/g) ?? []).filter((w) => w.length > 3);
+  const said = speaking.toLowerCase().match(WORD_RE) ?? [];
+  const long = (heard.toLowerCase().match(WORD_RE) ?? []).filter((w) => w.length > 3);
   const mine = long.filter((w) => said.some((r) => r === w || r.startsWith(w.slice(0, 4))));
   return long.length >= 3 && mine.length < 0.3 * long.length;
 }

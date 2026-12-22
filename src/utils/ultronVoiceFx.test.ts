@@ -4,6 +4,7 @@ import {
   applyUltronFx,
   applyUltronFxToWav,
   cleanTextForSpeech,
+  hasDevanagari,
   isHindiText,
   splitSpeechChunks,
   wrapPcm16AsWav,
@@ -39,9 +40,16 @@ function makeSineWav(sr: number, hz: number, seconds: number): Uint8Array {
 test('isHindiText matches Devanagari and Hinglish, rejects English', () => {
   assert.equal(isHindiText('Haan, sir, Vishal sir ne kiya hai. Koi aur baat?'), true);
   assert.equal(isHindiText('Aaj Delhi mein clear sky hai, aur mausam accha hai.'), true);
+  assert.equal(isHindiText('Boss, aaj apki aawaj thoda mota aa raha hai, kya hua?'), true);
+  assert.equal(isHindiText('Haan boss, bataiye!'), true);
+  assert.equal(isHindiText('Namaste'), true);
+  assert.equal(isHindiText('Main Ultron hoon. Bataiye sir, aaj kya madad karoon?'), true);
   assert.equal(isHindiText('नमस्ते सर'), true);
+  assert.equal(hasDevanagari('नमस्ते सर'), true);
+  assert.equal(hasDevanagari('Main Ultron hoon'), false);
   assert.equal(isHindiText("It's 12:26 AM. Your latest email is from GitHub."), false);
   assert.equal(isHindiText('Open my email and read the latest message to me.'), false);
+  assert.equal(isHindiText('Your battery is at 80 percent.'), false);
 });
 
 test('applyUltronFx transforms signal, normalizes peak <= 0.91, tapers edges, and respects amount=0', () => {
@@ -92,9 +100,10 @@ test('wrapPcm16AsWav wraps headerless PCM16 cleanly into RIFF WAVE', () => {
   assert.equal(String.fromCharCode(wav[8], wav[9], wav[10], wav[11]), 'WAVE');
 });
 
-test('cleanTextForSpeech strips markdown/URLs and splitSpeechChunks splits long replies cleanly', () => {
+test('cleanTextForSpeech strips markdown/URLs/emojis and splitSpeechChunks splits long replies cleanly', () => {
   const cleaned = cleanTextForSpeech('**Hello** check [this](https://example.com) and https://foo.bar `code`!');
   assert.equal(cleaned, 'Hello check this and code!');
+  assert.equal(cleanTextForSpeech('Haan boss 😊👍 , sab theek hai !'), 'Haan boss, sab theek hai!');
 
   const long =
     'Pehla sentence bahut clear hai. Dusra sentence bhi kaafi lamba hai taaki chunking properly test ho sake. Teesra sentence bilkul end mein aata hai aur bilkul cut nahi hoga.';

@@ -19,6 +19,10 @@ import {
   DEFAULT_ULTRON_DISLIKES,
   DEFAULT_ULTRON_LIKES,
 } from '../lib/ultronPersona';
+import {
+  DEFAULT_CARING_STATE,
+  type CaringRuntimeState,
+} from '../lib/caringEngine';
 import { normalizeWakeWord } from './ultronLogic';
 import {
   createInitialTownState,
@@ -58,6 +62,7 @@ const KEYS = {
   hindsight: 'openultron_hindsight_banks_v1',
   mnemos: 'openultron_mnemos_vault_v1',
   synq: 'openultron_synq_research_v1',
+  caring: 'openultron_human_caring_v1',
 };
 
 export const DEFAULT_SETTINGS: UltronSettings = {
@@ -79,6 +84,9 @@ export const DEFAULT_SETTINGS: UltronSettings = {
   voiceNaturalV1: true,
   ultronRedDefaultV1: true,
   personaMode: 'classic',
+  humanCaring: true,
+  caringVoiceMood: true,
+  caringCheckIns: true,
   ultronLikes: DEFAULT_ULTRON_LIKES,
   ultronDislikes: DEFAULT_ULTRON_DISLIKES,
   rate: 1.0,
@@ -329,6 +337,23 @@ export const loadSynqWorkspace = (): SynqWorkspaceState => {
   return createInitialSynqWorkspace();
 };
 export const saveSynqWorkspace = (w: SynqWorkspaceState) => writeJson(KEYS.synq, w);
+export const loadCaringState = (): CaringRuntimeState => {
+  const d = readJson<Partial<CaringRuntimeState> | null>(KEYS.caring, null);
+  if (!d || typeof d !== 'object') return { ...DEFAULT_CARING_STATE, lastCheckIns: {} };
+  return {
+    lastCheckIns:
+      d.lastCheckIns && typeof d.lastCheckIns === 'object' ? { ...d.lastCheckIns } : {},
+    baseline:
+      d.baseline &&
+      typeof d.baseline.pitchHz === 'number' &&
+      typeof d.baseline.rms === 'number' &&
+      typeof d.baseline.samples === 'number'
+        ? { ...d.baseline }
+        : null,
+    lastActivityAt: typeof d.lastActivityAt === 'number' ? d.lastActivityAt : 0,
+  };
+};
+export const saveCaringState = (c: CaringRuntimeState) => writeJson(KEYS.caring, c);
 
 export function clearAllLocalData(): void {
   try {

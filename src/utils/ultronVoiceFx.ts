@@ -12,26 +12,59 @@
 
 const HINGLISH_WORDS = new Set(
   (
-    'hai hain tha thi nahi nahin kya kyun kyon haan aur toh bhi abhi kuch koi baat kar karo ' +
-    'karna karenge karunga karte karti karta raha rahi rahe gaya gayi bolo batao theek thik accha acha ' +
-    'aap tum mujhe aapka aapki aapko mera meri mere apna apni apne kaise kaisa kab kahan yahan wahan jahan ' +
-    'yeh woh mein ka ki ke ko se ne lekin kyunki bahut zyada thoda thodi chahiye sakta sakte hoga hogi ' +
-    'baad pehle aaj kal hoon hun ho hua hui kiya diya liya kaam madad samajh dekho chalo bhai yaar dono sab'
+    'hai hain tha thi nahi nahin nhi kya kyun kyon kyunki haan han ha aur toh bhi abhi kuch koi baat kar karo ' +
+    'karna karenge karunga karungi karoon karun karte karti karta raha rahi rahe gaya gayi gaye bolo bolna ' +
+    'batao bataiye batana bata theek thik accha acha achha bura aap tum mujhe mujhko tujhe tumhe tumko ' +
+    'aapka aapki aapke aapko aapne mera meri mere maine mene tera teri tere tumhara tumhari tumhare ' +
+    'hamara hamari hamare apna apni apne kaise kaisa kaisi kab kahan yahan wahan jahan idhar udhar kidhar ' +
+    'yeh woh yehi yahi wohi wahi mein hoon hun ho hua hui hue kiya diya liya liye diye kaam madad samajh ' +
+    'samjho samjha samjhi dekho dekhiye dekh suno suniye sun chalo chal chalte chalu bhai yaar didi behen ' +
+    'dost dono sab sabhi bahut bohot bohut zyada jyada zada thoda thodi thode kafi kaafi chahiye sakta sakte ' +
+    'sakti hoga hogi honge hota hoti hote baad pehle pahle aaj kal parso khana khaya khayi paani pani ' +
+    'neend jaag jaago raat subah shaam dopahar aawaj awaaz khush lag laga lagi tabiyat dawai aaram shukriya ' +
+    'namaste mausam waqt samay zaroor shayad bilkul pata naam paisa dil dimag aankh haath dard bukhar sardi ' +
+    'khansi bhookh pyaas chinta pareshan thak thaka thaki ghar matlab jao jaaiye jaiye aao aaiye ruko rukiye ' +
+    'unko unka unki unhe uska uski usko iska iski isko isse usse bahar andar upar neeche sahi galat mota moti ' +
+    'patla lamba chota chhota bada badi din mahina saal ghanta baje yaad bhool maaf kripya kariye kijiye ' +
+    'soch socho mil mila mili chuka chuki chuke rakh rakho rakhi dikhao chalao kholo band phir fir kitna kitni ' +
+    'kitne kiska kiski kaun agar magar lekin bina saath sath paas door jaldi dheere sabse hamesha kabhi sirf ' +
+    'bas kaise kaisi kaisa chahat zindagi bharosa koshish intezar zaruri zaroori tayaar taiyaar khayal ' +
+    'khayaal fikr dar darr gussa naraz udaas akela akeli peena piya peeya piyo khaao khilaiye soye soya soyi'
+  ).split(' ')
+);
+
+const CLEAR_ENGLISH_WORDS = new Set(
+  (
+    'the is are was were your my his her our their this that these those open check read email latest ' +
+    'message from with have has had will would could should about what when where which please thank ' +
+    'thanks hello battery timer alarm weather news schedule calendar today tomorrow yesterday'
   ).split(' ')
 );
 
 /**
- * Detect Devanagari Hindi or mostly Hinglish text (mirrors `is_hindi()` in ultron_voice.py).
+ * Returns true if the text contains any Devanagari Unicode characters.
+ */
+export function hasDevanagari(text: string): boolean {
+  return /[\u0900-\u097f]/.test(text);
+}
+
+/**
+ * Detect Devanagari Hindi or Hinglish text (mirrors `is_hindi()` in ultron_voice.py).
  */
 export function isHindiText(text: string): boolean {
-  if (/[\u0900-\u097f]/.test(text)) return true;
+  if (hasDevanagari(text)) return true;
   const words = text.toLowerCase().match(/[a-z]+/g) ?? [];
   if (words.length === 0) return false;
-  let hits = 0;
+  let hiHits = 0;
+  let enHits = 0;
   for (const w of words) {
-    if (HINGLISH_WORDS.has(w)) hits++;
+    if (HINGLISH_WORDS.has(w)) hiHits++;
+    if (CLEAR_ENGLISH_WORDS.has(w)) enHits++;
   }
-  return hits >= 2 && hits >= 0.25 * words.length;
+  if (hiHits >= 2 && hiHits >= 0.25 * words.length) return true;
+  if (words.length <= 5 && hiHits >= 1 && enHits === 0) return true;
+  if (hiHits >= 3 && hiHits >= enHits) return true;
+  return false;
 }
 
 /**
@@ -43,10 +76,13 @@ export function cleanTextForSpeech(raw: string): string {
     .replace(/`([^`]+)`/g, '$1') // unwrap inline code
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1') // markdown link -> label (before raw URL strip)
     .replace(/https?:\/\/\S+/g, ' ') // drop bare URLs
+    .replace(/\p{Extended_Pictographic}/gu, ' ') // strip emojis so TTS never reads emoji names
+    .replace(/[\uFE0F\u200D]/g, '') // strip emoji variation selectors / ZWJ
     .replace(/[*_~#>|]+/g, ' ') // strip markdown symbols
     .replace(/^\s*[-•·]\s+/gm, '') // strip bullet prefixes
     .replace(/\s*[—–]\s*/g, ', ') // dashes -> natural breath pause
     .replace(/\.{2,}/g, '.') // collapse ellipses
+    .replace(/\s+([,.;:!?।])/g, '$1') // tighten punctuation spacing
     .replace(/\s+/g, ' ')
     .trim();
 }

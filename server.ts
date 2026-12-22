@@ -6,6 +6,7 @@ import { GoogleGenAI } from '@google/genai';
 import {
   applyUltronFxToWav,
   cleanTextForSpeech,
+  hasDevanagari,
   isHindiText,
   wrapPcm16AsWav,
 } from './src/utils/ultronVoiceFx.ts';
@@ -14,6 +15,11 @@ import {
   DEFAULT_ULTRON_LIKES,
   PERSONA_META,
 } from './src/lib/ultronPersona.ts';
+import {
+  buildCaringPromptInstruction,
+  sanitizeCaringContext,
+  type CaringPromptContext,
+} from './src/lib/caringEngine.ts';
 import {
   applyTransform,
   evaluateCondition,
@@ -111,7 +117,7 @@ const audioAi = new GoogleGenAI({
 const TTS_PRIMARY_MODEL = 'gemini-3.8-flash-lite-tts';
 const TTS_FALLBACK_MODEL = 'gemini-3.8-flash-tts';
 const TTS_MODELS = [TTS_PRIMARY_MODEL, TTS_FALLBACK_MODEL] as const;
-const TTS_ATTEMPT_TIMEOUT_MS = 7_000;
+const TTS_ATTEMPT_TIMEOUT_MS = 4_500;
 const ttsQuotaBlockedUntil = new Map<string, number>();
 const ttsFailureMeta = new Map<string, { failCount: number; lastErrorCode: string; lastFailedAt: number }>();
 const ttsCache = new Map<
@@ -337,6 +343,7 @@ function buildSystemInstruction(params: {
   mode: string;
   voiceChat?: boolean;
   personaMode?: 'classic' | 'tactical' | 'witty';
+  caringContext?: CaringPromptContext | null;
   ultronLikes?: string[];
   ultronDislikes?: string[];
   userName: string;
@@ -351,6 +358,7 @@ function buildSystemInstruction(params: {
     mode,
     voiceChat,
     personaMode,
+    caringContext,
     ultronLikes,
     ultronDislikes,
     userName,
@@ -368,8 +376,14 @@ function buildSystemInstruction(params: {
       ? 'Respond in clear, natural Hindi (Devanagari script) unless technical terms are clearer in English.'
       : 'Respond in clear, direct, natural English.';
 
+  const dualSpeechRule =
+    voiceChat && language === 'Hinglish'
+      ? ' DUAL VOICE OUTPUT: On the next line right after your Roman Hinglish reply, write "SPEECH: " followed by the exact same reply in clear spoken Devanagari Hindi (write "Ultron" as "अल्ट्रॉन", "Boss" as "बॉस", "Sir" as "सर", keeping only technical English words like timer/WiFi/email/PDF readable). The app shows only the first line and speaks the SPEECH line instantly.'
+      : '';
+
   const modeRule = voiceChat
-    ? 'LIVE VOICE-TO-VOICE MODE: Reply naturally as spoken conversation in 1 to 2 crisp sentences (max ~40 words unless asked for detail). Avoid markdown symbols, bullet lists, asterisks, URLs, or code blocks so your voice sounds natural and fast.'
+    ? 'LIVE VOICE-TO-VOICE MODE: Reply naturally as spoken conversation in 1 to 2 crisp sentences (max ~40 words unless asked for detail). Avoid markdown symbols, bullet lists, asterisks, URLs, emojis, or SMS abbreviations (write full natural words like "kya", "nahi", "kar", "hoon", not "kr"/"nhi"/"h") so speech pronunciation stays clear and accurate. VOICE-STT ACCURACY: Always answer what the user literally said when it is a real, meaningful word (for example, "register" / "रजिस्टर" means a notebook/record/attendance register or CPU register — NEVER assume it means a YouTuber or unrelated name!). Only recover an obvious speech-to-text typo when the phrase is genuinely broken/nonsensical (like "altron" -> "Ultron"), and if a spoken word sounds ambiguous between a normal word and a proper name, briefly ask what they meant instead of guessing.' +
+      dualSpeechRule
     : mode === 'concise'
     ? 'Keep answers ultra-brief (1-3 short sentences max), ideal for quick voice readout on mobile.'
     : mode === 'fast'
@@ -415,9 +429,12 @@ function buildSystemInstruction(params: {
           .join('\n')}`
       : '';
 
+  const caringBlock = buildCaringPromptInstruction(caringContext ?? null, callMe);
+
   return [
     `You are OpenUltron, a local-first personal voice AI assistant running on ${userName || 'the user'}'s device. Address them respectfully as "${callMe || 'sir'}" when natural.`,
     selectedPersona.promptRule,
+    caringBlock,
     'Stay grounded and protective of user privacy. Do not invent fake hardware control or pretend to access private OS files.',
     langRule,
     modeRule,
@@ -1055,11 +1072,13 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
       : [];
 
     const timeZone = sanitizeTimeZone(body.timeZone);
+    const caringContext = sanitizeCaringContext(body.caringContext);
     const systemInstruction = buildSystemInstruction({
       language,
       mode,
       voiceChat,
       personaMode,
+      caringContext,
       ultronLikes,
       ultronDislikes,
       userName,
@@ -1069,6 +1088,19 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
       docs,
       timeZone,
     });
+
+    const splitReplyAndSpeech = (raw: string): { reply: string; speechText?: string } => {
+      const trimmed = raw.trim();
+      if (!trimmed) return { reply: '' };
+      const match = trimmed.match(/\n\s*SPEECH\s*:\s*([\s\S]+)$/i);
+      if (!match) return { reply: trimmed };
+      const replyPart = trimmed.slice(0, match.index).trim();
+      const speechPart = cleanTextForSpeech(match[1].replace(/^["']|["']$/g, '').trim());
+      if (replyPart && speechPart && hasDevanagari(speechPart)) {
+        return { reply: replyPart, speechText: speechPart };
+      }
+      return { reply: replyPart || trimmed };
+    };
 
     const formatReplyFallback = (rawReply: string, actions: PendingAction[]) => {
       if (rawReply) return rawReply;
@@ -1106,8 +1138,10 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
         temperature: voiceChat ? 0.55 : mode === 'fast' ? 0.5 : 0.65,
         maxTokens: voiceChat ? 220 : mode === 'concise' ? 320 : 1024,
       });
+      const rawGroqSplit = splitReplyAndSpeech(result.text);
       return {
-        reply: formatReplyFallback(result.text, result.pendingActions),
+        reply: formatReplyFallback(rawGroqSplit.reply, result.pendingActions),
+        speechText: rawGroqSplit.speechText,
         pendingActions: result.pendingActions,
         sources: [] as SourceCitation[],
         searchFallbackUsed: noteWebSearchUnavailable,
@@ -1208,10 +1242,12 @@ app.post('/api/ultron/chat', async (req: Request, res: Response) => {
 
     const pendingActions = extractPendingActions(interaction.steps);
     const sources = extractCitations(interaction.steps);
-    const reply = formatReplyFallback(interaction.output_text?.trim() ?? '', pendingActions);
+    const splitOut = splitReplyAndSpeech(interaction.output_text?.trim() ?? '');
+    const reply = formatReplyFallback(splitOut.reply, pendingActions);
 
     return res.json({
       reply,
+      speechText: splitOut.speechText,
       pendingActions,
       sources,
       searchFallbackUsed,
@@ -2194,6 +2230,7 @@ async function fetchElevenLabsAudioOnce(params: {
   modelId: string;
   text: string;
   outputFormat: 'pcm_24000' | 'mp3_44100_128';
+  languageCode?: 'hi' | 'en';
 }): Promise<globalThis.Response> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ELEVENLABS_TIMEOUT_MS);
@@ -2201,6 +2238,22 @@ async function fetchElevenLabsAudioOnce(params: {
     const url = `${ELEVENLABS_BASE_URL}/v1/text-to-speech/${encodeURIComponent(
       params.voiceId
     )}?output_format=${params.outputFormat}`;
+    const supportsLangCode =
+      params.modelId === 'eleven_flash_v2_5' || params.modelId === 'eleven_turbo_v2_5';
+    const payload: Record<string, unknown> = {
+      text: params.text,
+      model_id: params.modelId,
+      voice_settings: {
+        stability: params.languageCode === 'hi' ? 0.58 : 0.52,
+        similarity_boost: 0.78,
+        style: params.languageCode === 'hi' ? 0.15 : 0.25,
+        use_speaker_boost: true,
+      },
+    };
+    if (supportsLangCode && params.languageCode) {
+      payload.language_code = params.languageCode;
+      payload.apply_text_normalization = 'on';
+    }
     return await fetch(url, {
       method: 'POST',
       headers: {
@@ -2209,16 +2262,7 @@ async function fetchElevenLabsAudioOnce(params: {
         Accept: params.outputFormat === 'pcm_24000' ? 'application/octet-stream' : 'audio/mpeg',
       },
       signal: controller.signal,
-      body: JSON.stringify({
-        text: params.text,
-        model_id: params.modelId,
-        voice_settings: {
-          stability: 0.52,
-          similarity_boost: 0.78,
-          style: 0.25,
-          use_speaker_boost: true,
-        },
-      }),
+      body: JSON.stringify(payload),
     });
   } finally {
     clearTimeout(timer);
@@ -2230,6 +2274,7 @@ async function synthesizeWithElevenLabs(params: {
   voiceId: string;
   modelId: string;
   fxAmount: number;
+  languageCode?: 'hi' | 'en';
 }): Promise<{ buf: Buffer; contentType: 'audio/wav' | 'audio/mpeg'; modelUsed: string }> {
   const apiKey = getElevenLabsApiKey();
   if (!apiKey) {
@@ -2258,6 +2303,7 @@ async function synthesizeWithElevenLabs(params: {
 
   const wantPcm = params.fxAmount > 0 && elevenLabsPcmAllowed !== false;
   let outputFormat: 'pcm_24000' | 'mp3_44100_128' = wantPcm ? 'pcm_24000' : 'mp3_44100_128';
+  let activeLangCode = params.languageCode;
 
   try {
     let response = await fetchElevenLabsAudioOnce({
@@ -2266,7 +2312,23 @@ async function synthesizeWithElevenLabs(params: {
       modelId: params.modelId,
       text: params.text,
       outputFormat,
+      languageCode: activeLangCode,
     });
+
+    // Fallback cleanly if model rejects language_code / apply_text_normalization.
+    if (response.status === 400 && activeLangCode) {
+      const errBody = await response.clone().text().catch(() => '');
+      if (/language_code|text_normalization/i.test(errBody)) {
+        activeLangCode = undefined;
+        response = await fetchElevenLabsAudioOnce({
+          apiKey,
+          voiceId: params.voiceId,
+          modelId: params.modelId,
+          text: params.text,
+          outputFormat,
+        });
+      }
+    }
 
     // Free/Starter tiers sometimes disallow raw PCM output; seamlessly switch to MP3.
     if (outputFormat === 'pcm_24000' && (response.status === 400 || response.status === 403)) {
@@ -2280,6 +2342,7 @@ async function synthesizeWithElevenLabs(params: {
           modelId: params.modelId,
           text: params.text,
           outputFormat,
+          languageCode: activeLangCode,
         });
       } else {
         const err = new Error('ElevenLabs rejected the synthesis request.') as Error & {
@@ -2610,7 +2673,52 @@ app.get('/api/ultron/voices/elevenlabs', async (_req: Request, res: Response) =>
   }
 });
 
-// OpenUltron signature voice endpoint (supports ElevenLabs + Gemini TTS failover)
+const HINDI_SCRIPT_CACHE_MAX = 300;
+const HINDI_SCRIPT_TIMEOUT_MS = 2_000;
+const hindiScriptCache = new Map<string, string>();
+
+async function toSpokenHindiScript(text: string): Promise<{ spokenText: string; script: 'devanagari' | 'original' }> {
+  if (hasDevanagari(text)) {
+    return { spokenText: text, script: 'devanagari' };
+  }
+  if (!process.env.GEMINI_API_KEY) {
+    return { spokenText: text, script: 'original' };
+  }
+  const cached = hindiScriptCache.get(text);
+  if (cached) {
+    hindiScriptCache.delete(text);
+    hindiScriptCache.set(text, cached);
+    return { spokenText: cached, script: 'devanagari' };
+  }
+  try {
+    const reqPromise = ai.interactions.create({
+      model: FALLBACK_MODEL,
+      system_instruction:
+        'You are a Hindi speech-pronunciation normalizer. Convert the user Roman Hinglish text into natural, accurate spoken Devanagari Hindi (हिन्दी) so a Hindi TTS voice pronounces every word properly. ' +
+        'Rules: Keep exact meaning and tone. Transliterate Hindi words into crisp Devanagari with accurate matras (e.g., "Main Ultron hoon. Bataiye sir, aaj kya madad karoon?" -> "मैं अल्ट्रॉन हूँ। बताइए सर, आज क्या मदद करूँ?", "Boss, aaj apki aawaj thodi moti aa rahi hai" -> "बॉस, आज आपकी आवाज़ थोड़ी मोटी आ रही है।"). ' +
+        'Transliterate "Ultron" as "अल्ट्रॉन", "Boss" as "बॉस", "Sir" as "सर". Keep genuine technical English terms, brand names, acronyms, and URLs readable (e.g., "timer", "WiFi", "email", "PDF", "Google", "Chrome", "API"). ' +
+        'Write short Hindi numbers cleanly in Hindi words if natural for speech (e.g., "10 sec" -> "दस सेकंड"). Output ONLY the final spoken text line with no quotes, labels, or explanations.',
+      input: text,
+      generation_config: { thinking_level: 'minimal' },
+      store: false,
+    });
+    const interaction = await withTimeout(reqPromise, HINDI_SCRIPT_TIMEOUT_MS);
+    const out = cleanTextForSpeech(interaction.output_text?.trim() ?? '');
+    if (out && hasDevanagari(out) && out.length <= Math.max(60, text.length * 3.5)) {
+      if (hindiScriptCache.size >= HINDI_SCRIPT_CACHE_MAX) {
+        const oldest = hindiScriptCache.keys().next().value;
+        if (oldest) hindiScriptCache.delete(oldest);
+      }
+      hindiScriptCache.set(text, out);
+      return { spokenText: out, script: 'devanagari' };
+    }
+  } catch {
+    // Graceful fallback to original text so TTS never stalls
+  }
+  return { spokenText: text, script: 'original' };
+}
+
+// Ultron voice endpoint (auto-routes Hindi/Hinglish to native Gemini hi-IN; English uses ElevenLabs with Gemini failover)
 app.post('/api/ultron/speak', async (req: Request, res: Response) => {
   try {
     const body = req.body ?? {};
@@ -2624,11 +2732,19 @@ app.post('/api/ultron/speak', async (req: Request, res: Response) => {
     const providerPref: 'auto' | 'elevenlabs' | 'gemini' =
       prefRaw === 'elevenlabs' || prefRaw === 'gemini' ? prefRaw : 'auto';
 
+    const reqLanguage =
+      typeof body.language === 'string' && ALLOWED_LANGUAGES.has(body.language)
+        ? String(body.language)
+        : '';
+
     const hasElevenLabs = Boolean(getElevenLabsApiKey());
     const hasGemini = Boolean(process.env.GEMINI_API_KEY);
 
     if (!hasElevenLabs && !hasGemini) {
-      return res.status(503).json({ error: 'AI service key is not configured yet.', code: 'MISSING_KEY' });
+      return res.status(503).json({
+        error: 'Voice synthesis is not configured on the server.',
+        code: 'MISSING_KEY',
+      });
     }
     if (providerPref === 'elevenlabs' && !hasElevenLabs) {
       return res.status(503).json({
@@ -2645,16 +2761,22 @@ app.post('/api/ultron/speak', async (req: Request, res: Response) => {
 
     const fxRaw = Number(body.fxAmount);
     const fxAmount = Number.isFinite(fxRaw) ? Math.max(0, Math.min(2, fxRaw)) : 0;
-    const isHi = isHindiText(text);
+    const isHi = reqLanguage === 'Hindi' || isHindiText(text);
     const elVoiceId = resolveElevenLabsVoiceId(body.elevenLabsVoiceId);
     const elModelId = resolveElevenLabsModelId(body.elevenLabsModel);
 
+    // In Auto mode, prefer ElevenLabs Flash v2.5 with Devanagari + language_code='hi' for Hindi/Hinglish
+    // so voice replies arrive in ~0.3-0.5s instead of waiting on slow/rate-limited Gemini TTS timeouts.
+    // Users can still pick Gemini Charon manually in Settings -> Voice, and Gemini stays as failover.
     const tryElevenLabsFirst =
       hasElevenLabs && (providerPref === 'elevenlabs' || providerPref === 'auto');
+    const effectiveElModelId =
+      providerPref === 'auto' && isHi ? 'eleven_flash_v2_5' : elModelId;
 
+    const langTag = isHi ? 'hi-IN' : 'en-US';
     const cacheKey = tryElevenLabsFirst
-      ? `el|${elVoiceId}|${elModelId}|${fxAmount.toFixed(1)}|${text}`
-      : `Charon|${fxAmount.toFixed(1)}|${isHi ? 'hi' : 'en'}|${text}`;
+      ? `el|${elVoiceId}|${effectiveElModelId}|${langTag}|${fxAmount.toFixed(1)}|${text}`
+      : `Charon|${langTag}|${fxAmount.toFixed(1)}|${text}`;
 
     const cached = ttsCache.get(cacheKey);
     if (cached) {
@@ -2665,8 +2787,18 @@ app.post('/api/ultron/speak', async (req: Request, res: Response) => {
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Ultron-Voice-Cache', 'hit');
+      res.setHeader('X-Ultron-Voice-Lang', langTag);
       res.setHeader('X-Ultron-Voice-Model', cached.modelUsed);
       return res.send(cached.buf);
+    }
+
+    // Convert Roman Hinglish to Devanagari right before TTS so BOTH Gemini hi-IN and ElevenLabs pronounce Hindi accurately.
+    let spokenText = text;
+    let scriptUsed: 'devanagari' | 'original' = hasDevanagari(text) ? 'devanagari' : 'original';
+    if (isHi && !hasDevanagari(text)) {
+      const normalized = await toSpokenHindiScript(text);
+      spokenText = normalized.spokenText;
+      scriptUsed = normalized.script;
     }
 
     let outBuf: Buffer | null = null;
@@ -2676,10 +2808,11 @@ app.post('/api/ultron/speak', async (req: Request, res: Response) => {
     if (tryElevenLabsFirst) {
       try {
         const elResult = await synthesizeWithElevenLabs({
-          text,
+          text: spokenText,
           voiceId: elVoiceId,
-          modelId: elModelId,
+          modelId: effectiveElModelId,
           fxAmount,
+          languageCode: isHi ? 'hi' : 'en',
         });
         outBuf = elResult.buf;
         outType = elResult.contentType;
@@ -2688,32 +2821,50 @@ app.post('/api/ultron/speak', async (req: Request, res: Response) => {
         if (providerPref === 'elevenlabs' || !hasGemini) {
           throw elErr;
         }
-        console.warn('[/api/ultron/speak] ElevenLabs failed in auto mode; falling back to Gemini TTS');
+        console.warn('[/api/ultron/speak] ElevenLabs failed; falling back to Gemini TTS');
       }
     }
 
     if (!outBuf) {
       if (!hasGemini) {
         return res.status(503).json({ error: 'Voice provider is temporarily unavailable.', code: 'MISSING_KEY' });
+      } else {
+        const style = isHi
+          ? 'Native Indian male voice speaking fluent, natural Hindi in clear Devanagari pronunciation with accurate matras, crisp retroflex consonants, warm calm conversational pace, and zero Western or British accent.'
+          : 'Warm, natural, calm, clear human-sounding male voice speaking steadily at a conversational pace.';
+        try {
+          const geminiResult = await runTtsWithFallback({
+            text: spokenText,
+            voice: 'Charon',
+            isHi,
+            style,
+          });
+          const rawWav = new Uint8Array(Buffer.from(geminiResult.b64, 'base64'));
+          outBuf = Buffer.from(applyUltronFxToWav(rawWav, fxAmount));
+          outType = 'audio/wav';
+          modelUsed = geminiResult.modelUsed;
+        } catch (gemErr) {
+          if (providerPref === 'gemini' || !hasElevenLabs) {
+            throw gemErr;
+          }
+          console.warn('[/api/ultron/speak] Gemini Hindi TTS failed; falling back to ElevenLabs Flash v2.5');
+          const elResult = await synthesizeWithElevenLabs({
+            text: spokenText,
+            voiceId: elVoiceId,
+            modelId: isHi ? 'eleven_flash_v2_5' : elModelId,
+            fxAmount,
+            languageCode: isHi ? 'hi' : 'en',
+          });
+          outBuf = elResult.buf;
+          outType = elResult.contentType;
+          modelUsed = elResult.modelUsed;
+        }
       }
-      const style = isHi
-        ? 'Warm, natural, calm, clear human-sounding male voice speaking fluent Hindi and Hinglish at a conversational pace.'
-        : 'Warm, natural, calm, clear human-sounding male voice speaking steadily at a conversational pace.';
-      const geminiResult = await runTtsWithFallback({
-        text,
-        voice: 'Charon',
-        isHi,
-        style,
-      });
-      const rawWav = new Uint8Array(Buffer.from(geminiResult.b64, 'base64'));
-      outBuf = Buffer.from(applyUltronFxToWav(rawWav, fxAmount));
-      outType = 'audio/wav';
-      modelUsed = geminiResult.modelUsed;
     }
 
     const finalCacheKey = modelUsed.startsWith('elevenlabs:')
-      ? `el|${elVoiceId}|${elModelId}|${fxAmount.toFixed(1)}|${text}`
-      : `Charon|${fxAmount.toFixed(1)}|${isHi ? 'hi' : 'en'}|${text}`;
+      ? `el|${elVoiceId}|${effectiveElModelId}|${langTag}|${fxAmount.toFixed(1)}|${text}`
+      : `Charon|${langTag}|${fxAmount.toFixed(1)}|${text}`;
 
     if (ttsCache.size >= TTS_CACHE_MAX) {
       const oldestKey = ttsCache.keys().next().value;
@@ -2726,6 +2877,8 @@ app.post('/api/ultron/speak', async (req: Request, res: Response) => {
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Ultron-Voice-Fx', fxAmount.toFixed(1));
+    res.setHeader('X-Ultron-Voice-Lang', langTag);
+    res.setHeader('X-Ultron-Voice-Script', scriptUsed);
     res.setHeader('X-Ultron-Voice-Model', modelUsed);
     return res.send(outBuf);
   } catch (err) {

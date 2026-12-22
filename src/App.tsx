@@ -62,6 +62,7 @@ import {
   loadLogs,
   loadMemories,
   loadMessages,
+  loadCaringState,
   loadMnemosWorkspace,
   loadReminders,
   loadSettings,
@@ -72,6 +73,7 @@ import {
   loadWorkflows,
   saveAgents,
   saveBrief,
+  saveCaringState,
   saveDocs,
   saveHindsightWorkspace,
   saveLettaWorkspace,
@@ -114,6 +116,17 @@ import {
   type OrbState,
 } from './lib/orbStates';
 import { useVoiceAssistant } from './hooks/useVoiceAssistant';
+import {
+  detectTextMoodCue,
+  evaluateProactiveCheckIn,
+  getMealWindow,
+  isLateNightHour,
+  pickCaringLine,
+  updateVoiceBaseline,
+  type CaringPromptContext,
+  type CaringRuntimeState,
+  type CaringTriggerKind,
+} from './lib/caringEngine';
 import { UltronHudView } from './components/UltronHudView';
 import { ChatView } from './components/ChatView';
 import { VisionView } from './components/VisionView';
@@ -395,6 +408,10 @@ export default function App() {
   );
   const [synqRunning, setSynqRunning] = useState(false);
   const [synqError, setSynqError] = useState<string | null>(null);
+  const [caringState, setCaringState] = useState<CaringRuntimeState>(() => loadCaringState());
+  const caringStateRef = useRef(caringState);
+  caringStateRef.current = caringState;
+  const testCheckInIdxRef = useRef(0);
 
   const [briefLoading, setBriefLoading] = useState(false);
   const [briefError, setBriefError] = useState<string | null>(null);
@@ -471,6 +488,7 @@ export default function App() {
   useEffect(() => saveHindsightWorkspace(hindsightWorkspace), [hindsightWorkspace]);
   useEffect(() => saveMnemosWorkspace(mnemosWorkspace), [mnemosWorkspace]);
   useEffect(() => saveSynqWorkspace(synqWorkspace), [synqWorkspace]);
+  useEffect(() => saveCaringState(caringState), [caringState]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -555,9 +573,11 @@ export default function App() {
       window.clearTimeout(relistenTimerRef.current);
       relistenTimerRef.current = null;
     }
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (!voiceChatRef.current && !settingsRef.current.handsFreeWake) return;
     relistenTimerRef.current = window.setTimeout(() => {
       relistenTimerRef.current = null;
+      if (typeof document !== 'undefined' && document.hidden) return;
       if (voiceChatRef.current) {
         voiceRef.current?.startListening(false, true);
       } else if (settingsRef.current.handsFreeWake) {
@@ -576,6 +596,7 @@ export default function App() {
     ultronVoice: settings.ultronVoice,
     ultronFx: settings.ultronFx,
     rate: settings.rate,
+    voiceBaseline: caringState.baseline,
     onWakeDetected: () => {
       voiceRef.current?.unlockAudio();
       pulseOrbBeat('wake');
@@ -652,6 +673,78 @@ export default function App() {
       showToast(voice.voiceError);
     }
   }, [activeTab, showToast, voice.voiceError]);
+
+  const emitCaringMessage = useCallback(
+    (kind: CaringTriggerKind, line: string, forceSpeak = false) => {
+      const msg: ChatMessage = {
+        id: `msg_care_${Date.now()}`,
+        role: 'assistant',
+        text: line,
+        timestamp: Date.now(),
+      };
+      setMessages((prev) => [...prev, msg]);
+      showToast(line.length > 70 ? `${line.slice(0, 67)}…` : line);
+      appendLog('info', 'ai', `Caring check-in (${kind})`);
+      setCaringState((prev) => ({
+        ...prev,
+        lastCheckIns: { ...prev.lastCheckIns, [kind]: Date.now() },
+      }));
+      if (forceSpeak || settingsRef.current.autoSpeak) {
+        lastSpokenRef.current = [...lastSpokenRef.current.slice(-2), line];
+        voiceRef.current?.unlockAudio();
+        voiceRef.current?.speak(line);
+      }
+    },
+    [appendLog, showToast]
+  );
+
+  const handleTestCaringCheckIn = useCallback(() => {
+    const sampleKinds: CaringTriggerKind[] = [
+      'heavy_voice',
+      'late_night',
+      'meal_lunch',
+      'happy_voice',
+      'idle_checkin',
+    ];
+    const kind = sampleKinds[testCheckInIdxRef.current % sampleKinds.length];
+    testCheckInIdxRef.current += 1;
+    const callMe = settingsRef.current.callMe || 'Boss';
+    const line = pickCaringLine(kind, settingsRef.current.language, callMe, Date.now());
+    emitCaringMessage(kind, line, true);
+  }, [emitCaringMessage]);
+
+  const handleResetVoiceBaseline = useCallback(() => {
+    setCaringState((prev) => ({ ...prev, baseline: null }));
+    showToast('Voice baseline reset — re-learning your normal voice');
+  }, [showToast]);
+
+  // Autonomous human-like caring check-ins (runs gently while visible & idle)
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (document.hidden) return;
+      const curSettings = settingsRef.current;
+      if (curSettings.humanCaring === false || curSettings.caringCheckIns === false) return;
+      if (isSending || voiceRef.current?.isListening || voiceRef.current?.isSpeaking || voiceRef.current?.isSynthLoading) {
+        return;
+      }
+      if (voiceChatRef.current) return;
+      const now = Date.now();
+      const localHour = getExactNow().getHours();
+      const res = evaluateProactiveCheckIn({
+        state: caringStateRef.current,
+        now,
+        localHour,
+        language: curSettings.language,
+        callMe: curSettings.callMe || 'Boss',
+        enableCheckIns: true,
+        enableVoiceMood: curSettings.caringVoiceMood !== false,
+      });
+      if (res) {
+        emitCaringMessage(res.kind, res.text, false);
+      }
+    }, 45_000);
+    return () => window.clearInterval(id);
+  }, [emitCaringMessage, isSending]);
 
   // Start/stop hands-free wake word mode when toggled in settings or when language changes
   useEffect(() => {
@@ -1060,6 +1153,37 @@ export default function App() {
 
       const relevantFacts = retrieveRelevantFacts(memoriesRef.current, text, 14);
       const isVoiceTurn = Boolean(opts?.fromVoice || voiceChatRef.current);
+      const nowMs = Date.now();
+      const prevActivityAt = caringStateRef.current.lastActivityAt;
+      const idleMinutes = prevActivityAt > 0 ? Math.max(0, Math.floor((nowMs - prevActivityAt) / 60_000)) : 0;
+      const voiceToneSnap = isVoiceTurn ? voiceRef.current?.consumeLastVoiceTone() ?? null : null;
+      const humanCaringOn = settingsRef.current.humanCaring !== false;
+      const voiceMoodOn = settingsRef.current.caringVoiceMood !== false;
+
+      setCaringState((prev) => ({
+        ...prev,
+        lastActivityAt: nowMs,
+        baseline:
+          humanCaringOn && voiceMoodOn && voiceToneSnap
+            ? updateVoiceBaseline(prev.baseline, voiceToneSnap)
+            : prev.baseline,
+      }));
+
+      const localHour = getExactNow().getHours();
+      const caringContext: CaringPromptContext | null = humanCaringOn
+        ? {
+            enabled: true,
+            voiceTone: voiceMoodOn && voiceToneSnap ? voiceToneSnap.tone : 'normal',
+            pitchRatio: voiceMoodOn && voiceToneSnap ? voiceToneSnap.pitchRatio : undefined,
+            energyRatio: voiceMoodOn && voiceToneSnap ? voiceToneSnap.energyRatio : undefined,
+            brightnessRatio: voiceMoodOn && voiceToneSnap ? voiceToneSnap.brightnessRatio : undefined,
+            textMood: detectTextMoodCue(text),
+            localHour,
+            idleMinutes,
+            mealWindow: getMealWindow(localHour),
+            lateNight: isLateNightHour(localHour),
+          }
+        : null;
 
       setMessages((prev) => [...prev, userMsg]);
       setIsSending(true);
@@ -1077,6 +1201,7 @@ export default function App() {
             voiceChat: isVoiceTurn,
             timeZone: getClientTimeZone(),
             settings: settingsRef.current,
+            caringContext,
             memories: relevantFacts.map((m) => ({
               text: m.text || m.note,
               trust: m.trust,
@@ -1092,6 +1217,7 @@ export default function App() {
 
         const data = (await res.json()) as {
           reply?: string;
+          speechText?: string;
           pendingActions?: PendingAction[];
           sources?: SourceCitation[];
           latencyMs?: number;
@@ -1156,7 +1282,7 @@ export default function App() {
 
         if (settingsRef.current.autoSpeak || voiceChatRef.current || opts?.fromVoice) {
           lastSpokenRef.current = [...lastSpokenRef.current.slice(-2), replyText];
-          voice.speak(replyText);
+          voice.speak(replyText, data.speechText ? { speechText: data.speechText } : undefined);
         }
 
         // OpenUltron-style background fact extraction into LocalFactStore
@@ -3951,6 +4077,9 @@ export default function App() {
               }}
               onUpdateSettings={handleUpdateSettings}
               onSaveVoiceId={setVoiceId}
+              voiceBaseline={caringState.baseline}
+              onTestCaringCheckIn={handleTestCaringCheckIn}
+              onResetVoiceBaseline={handleResetVoiceBaseline}
               onClearAllData={handleClearAllData}
             />
           )}

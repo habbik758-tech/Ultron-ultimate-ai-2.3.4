@@ -20,6 +20,13 @@ import {
   type TtsServerStatus,
   type VoiceFallbackStatus,
 } from '../lib/voiceFallback';
+import {
+  buildVoiceToneSnapshot,
+  computeBrightness,
+  estimatePitchHz,
+  type VoiceBaseline,
+  type VoiceToneSnapshot,
+} from '../lib/caringEngine';
 
 const FALLBACK_STORAGE_KEY = 'ultron_voice_fallback_v2';
 
@@ -61,6 +68,7 @@ interface SpeechRecognitionAlternativeLike {
 interface SpeechRecognitionResultLike {
   isFinal: boolean;
   length: number;
+  [index: number]: SpeechRecognitionAlternativeLike | undefined;
   0: SpeechRecognitionAlternativeLike;
 }
 
@@ -72,6 +80,7 @@ interface SpeechRecognitionEventLike {
 interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
+  maxAlternatives?: number;
   lang: string;
   onresult: ((ev: SpeechRecognitionEventLike) => void) | null;
   onerror: ((ev: { error?: string }) => void) | null;
@@ -113,6 +122,7 @@ interface UseVoiceAssistantOptions {
   ultronVoice?: UltronVoiceName;
   ultronFx?: number;
   rate?: number;
+  voiceBaseline?: VoiceBaseline | null;
   onFinalTranscript: (text: string) => void;
   onWakeDetected?: () => void;
   onSpeakEnd?: () => void;
@@ -129,6 +139,7 @@ export function useVoiceAssistant({
   elevenLabsModel = 'eleven_multilingual_v2',
   ultronFx = 0,
   rate = 1.0,
+  voiceBaseline = null,
   onFinalTranscript,
   onWakeDetected,
   onSpeakEnd,
@@ -171,6 +182,16 @@ export function useVoiceAssistant({
   const wakeWordRef = useRef(wakeWord);
   const wakeModeRef = useRef(false);
   const speakSessionRef = useRef(0);
+  const voiceBaselineRef = useRef<VoiceBaseline | null>(voiceBaseline);
+  const toneAccumRef = useRef<{
+    pitchSum: number;
+    rmsSum: number;
+    brightSum: number;
+    frames: number;
+    startedAt: number;
+    lastSampleAt: number;
+  }>({ pitchSum: 0, rmsSum: 0, brightSum: 0, frames: 0, startedAt: 0, lastSampleAt: 0 });
+  const lastToneSnapshotRef = useRef<VoiceToneSnapshot | null>(null);
 
   onFinalRef.current = onFinalTranscript;
   onWakeDetectedRef.current = onWakeDetected;
@@ -178,6 +199,41 @@ export function useVoiceAssistant({
   wakeWordRef.current = wakeWord;
   languageRef.current = language;
   voiceStatusRef.current = voiceStatus;
+  voiceBaselineRef.current = voiceBaseline;
+
+  const finalizeToneBuffer = useCallback(() => {
+    const acc = toneAccumRef.current;
+    if (acc.frames >= 4) {
+      const avg = {
+        pitchHz: acc.pitchSum / acc.frames,
+        rms: acc.rmsSum / acc.frames,
+        brightness: acc.brightSum / acc.frames,
+        frames: acc.frames,
+        durationMs: acc.startedAt > 0 ? Math.max(0, Date.now() - acc.startedAt) : acc.frames * 120,
+      };
+      lastToneSnapshotRef.current = buildVoiceToneSnapshot(avg, voiceBaselineRef.current);
+    }
+    toneAccumRef.current = {
+      pitchSum: 0,
+      rmsSum: 0,
+      brightSum: 0,
+      frames: 0,
+      startedAt: 0,
+      lastSampleAt: 0,
+    };
+  }, []);
+
+  const consumeLastVoiceTone = useCallback((): VoiceToneSnapshot | null => {
+    if (toneAccumRef.current.frames >= 4) {
+      finalizeToneBuffer();
+    }
+    const snap = lastToneSnapshotRef.current;
+    lastToneSnapshotRef.current = null;
+    if (snap && Date.now() - snap.sampledAt <= 15_000) {
+      return snap;
+    }
+    return null;
+  }, [finalizeToneBuffer]);
 
   const commitVoiceStatus = useCallback((next: VoiceFallbackStatus) => {
     voiceStatusRef.current = next;
@@ -297,9 +353,18 @@ export function useVoiceAssistant({
       audioCtxRef.current = ctx;
       const source = ctx.createMediaStreamSource(stream);
       const analyser = ctx.createAnalyser();
-      analyser.fftSize = 256;
+      analyser.fftSize = 1024;
       source.connect(analyser);
       const data = new Uint8Array(analyser.frequencyBinCount);
+      const timeData = new Float32Array(analyser.fftSize);
+      toneAccumRef.current = {
+        pitchSum: 0,
+        rmsSum: 0,
+        brightSum: 0,
+        frames: 0,
+        startedAt: 0,
+        lastSampleAt: 0,
+      };
 
       const tick = () => {
         analyser.getByteFrequencyData(data);
@@ -307,6 +372,28 @@ export function useVoiceAssistant({
         for (let i = 0; i < data.length; i++) sum += data[i];
         const avg = sum / data.length;
         setAudioLevel(Math.min(1, avg / 90));
+
+        // Sample pitch & spectral brightness lazily (~8 Hz) to keep CPU near zero
+        const now = performance.now();
+        if (now - toneAccumRef.current.lastSampleAt >= 120) {
+          toneAccumRef.current.lastSampleAt = now;
+          analyser.getFloatTimeDomainData(timeData);
+          let rmsSum = 0;
+          for (let i = 0; i < timeData.length; i++) rmsSum += timeData[i] * timeData[i];
+          const rms = Math.sqrt(rmsSum / timeData.length);
+          if (rms >= 0.025) {
+            const pitch = estimatePitchHz(timeData, ctx.sampleRate);
+            if (pitch !== null) {
+              if (toneAccumRef.current.startedAt === 0) {
+                toneAccumRef.current.startedAt = Date.now();
+              }
+              toneAccumRef.current.pitchSum += pitch;
+              toneAccumRef.current.rmsSum += rms;
+              toneAccumRef.current.brightSum += computeBrightness(data);
+              toneAccumRef.current.frames += 1;
+            }
+          }
+        }
         rafRef.current = requestAnimationFrame(tick);
       };
       tick();
@@ -412,6 +499,7 @@ export function useVoiceAssistant({
         // Keep continuous mode for wake word listening so phrases keep streaming across pauses
         rec.continuous = wakeModeRef.current;
         rec.interimResults = true;
+        rec.maxAlternatives = 3;
         rec.lang = getLangCode(languageRef.current);
         let sawFatalError = false;
 
@@ -420,11 +508,28 @@ export function useVoiceAssistant({
           let interim = '';
           let finalChunk = '';
           for (let i = event.resultIndex; i < event.results.length; i++) {
-            const text = event.results[i][0]?.transcript ?? '';
-            if (event.results[i].isFinal) {
-              finalChunk += text + ' ';
+            const res = event.results[i];
+            let picked = res[0]?.transcript ?? '';
+            if (res.isFinal && res.length > 1) {
+              for (let a = 1; a < Math.min(3, res.length); a++) {
+                const alt = res[a]?.transcript ?? '';
+                if (!alt) continue;
+                if (
+                  wakeModeRef.current &&
+                  (extractWakeWordCommand(alt, wakeWordRef.current).matched ||
+                    isGoodbyePhrase(alt, wakeWordRef.current)) &&
+                  !extractWakeWordCommand(picked, wakeWordRef.current).matched &&
+                  !isGoodbyePhrase(picked, wakeWordRef.current)
+                ) {
+                  picked = alt;
+                  break;
+                }
+              }
+            }
+            if (res.isFinal) {
+              finalChunk += picked + ' ';
             } else {
-              interim += text;
+              interim += picked;
             }
           }
           if (interim.trim()) {
@@ -472,6 +577,7 @@ export function useVoiceAssistant({
                 return;
               }
               lastWakeCommandRef.current = { text: norm, at: now };
+              finalizeToneBuffer();
               onFinalRef.current(command);
               return;
             }
@@ -486,10 +592,12 @@ export function useVoiceAssistant({
                 return;
               }
               lastWakeCommandRef.current = { text: norm, at: now };
+              finalizeToneBuffer();
               onFinalRef.current(finalized);
             }
           } else {
             // Pause mic cleanly while Ultron thinks and speaks to avoid echo feedback
+            finalizeToneBuffer();
             teardownRecognition(false);
             autoRestartRef.current = false;
             stopMeter();
@@ -644,7 +752,7 @@ export function useVoiceAssistant({
 
       launchSession();
     },
-    [armWakeWindow, clearRestartTimer, clearWakeArm, startMeter, stopListening, stopMeter, teardownRecognition]
+    [armWakeWindow, clearRestartTimer, clearWakeArm, finalizeToneBuffer, startMeter, stopListening, stopMeter, teardownRecognition]
   );
 
   const stopSpeaking = useCallback(() => {
@@ -677,9 +785,10 @@ export function useVoiceAssistant({
         voice?: UltronVoiceName;
         fx?: number;
         forceRetryNeural?: boolean;
+        speechText?: string;
       }
     ) => {
-      const clean = cleanTextForSpeech(text);
+      const clean = cleanTextForSpeech(override?.speechText?.trim() || text);
       if (!clean) {
         onSpeakEndRef.current?.();
         return;
@@ -716,8 +825,17 @@ export function useVoiceAssistant({
         return;
       }
 
-      // Use larger chunks for neural TTS so typical replies take only 1 API call (cuts quota burn 2-4x)
-      const chunks = splitSpeechChunks(clean, 950);
+      // Fast-start chunking: keep the first sentence small so audio starts speaking quickly
+      // while the remainder prefetches in parallel.
+      const fineChunks = splitSpeechChunks(clean, 110);
+      const chunks: string[] = [];
+      if (fineChunks.length > 1) {
+        chunks.push(fineChunks[0]);
+        const rest = fineChunks.slice(1).join(' ');
+        chunks.push(...splitSpeechChunks(rest, 950));
+      } else {
+        chunks.push(...splitSpeechChunks(clean, 950));
+      }
       if (chunks.length === 0) {
         onSpeakEndRef.current?.();
         return;
@@ -741,6 +859,7 @@ export function useVoiceAssistant({
             text: chunkText,
             voice: 'Charon',
             fxAmount: fxVal,
+            language: languageRef.current,
             provider: voiceProvider,
             elevenLabsVoiceId,
             elevenLabsModel,
@@ -929,20 +1048,37 @@ export function useVoiceAssistant({
     ]
   );
 
-  // Resume wake word listening when returning from a backgrounded browser tab
+  // Immediately release mic & audio focus when tab/app goes to background so background audio/games are never blocked
   useEffect(() => {
     if (typeof document === 'undefined') return;
+    const releaseForBackground = () => {
+      if (recognitionRef.current || streamRef.current || restartTimerRef.current !== null || meterPulseTimerRef.current !== null) {
+        if (wakeModeRef.current) {
+          pausedForHiddenRef.current = true;
+        }
+        clearRestartTimer();
+        teardownRecognition(true);
+        stopMeter();
+        setIsListening(false);
+        setIsWakeListening(false);
+        setInterimText('');
+      }
+    };
     const onVisibility = () => {
-      if (!document.hidden && pausedForHiddenRef.current && wakeModeRef.current && !recognitionRef.current) {
+      if (document.hidden) {
+        releaseForBackground();
+      } else if (pausedForHiddenRef.current && wakeModeRef.current && !recognitionRef.current) {
         pausedForHiddenRef.current = false;
         startListening(true, false);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', releaseForBackground);
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', releaseForBackground);
     };
-  }, [startListening]);
+  }, [clearRestartTimer, startListening, stopMeter, teardownRecognition]);
 
   // Fetch initial secret-free Ultron TTS status
   useEffect(() => {
@@ -976,5 +1112,6 @@ export function useVoiceAssistant({
     unlockAudio,
     refreshServerTtsStatus,
     retryNeuralVoice,
+    consumeLastVoiceTone,
   };
 }
